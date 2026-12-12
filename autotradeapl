@@ -79,14 +79,14 @@ end
 --[[ /ZP:RUNTIME ]]
 
 --[[
-	Anime Pixel Legends - Auto Trade (ZeroPoint)
+	Anime Pixel Legends - Auto Trade (Apexxeus)
 	Executors: loadstring / a single execute of this file.
 
 	Controls (after the script runs):
-		getgenv().ZeroPoint.Toggle()        - show / hide the window (or the on-screen TRADE button)
-		getgenv().ZeroPoint.Stop()          - kill switch (destroys UI, disconnects everything)
-		getgenv().ZeroPoint.cfg             - live config table
-		getgenv().ZeroPoint.state           - live runtime state
+		getgenv().Apexxeus.Toggle()        - show / hide the window (or the on-screen TRADE button)
+		getgenv().Apexxeus.Stop()          - kill switch (destroys UI, disconnects everything)
+		getgenv().Apexxeus.cfg             - live config table
+		getgenv().Apexxeus.state           - live runtime state
 	Also: getgenv().SBP_STOP() stops this script.
 
 	The window never touches anything until you enable a switch:
@@ -190,7 +190,7 @@ local function log(text)
 		table.remove(logLines, 1)
 	end
 	if cfg.debug then
-		print("[ZeroPoint Trade] " .. tostring(text))
+		print("[Apexxeus Trade] " .. tostring(text))
 	end
 	state.dirty.lists = true
 end
@@ -446,10 +446,23 @@ end
 -- catalogue of everything I own that can be traded
 --==============================================================
 local CAT_KINDS = { "char", "pet", "gear", "egg" }
-local catalogue = { char = {}, pet = {}, gear = {}, egg = {}, builtAt = 0, building = false }
+local catalogue = { char = {}, pet = {}, gear = {}, egg = {}, stats = {}, builtAt = 0, building = false }
 
 -- the game's own gear rarity floor for trades (Meta.TradeGearMin)
 local GEAR_TRADE_MIN = tonumber(Modules.Meta and Modules.Meta.TradeGearMin) or 4
+
+-- which rarity keys the game itself calls "Secret"
+local SECRET_RARITY = {}
+pcall(function()
+	for key, info in pairs(Modules.Meta.GearRarities) do
+		local values = typeof(info) == "table" and info or { info }
+		for _, v in pairs(values) do
+			if typeof(v) == "string" and string.lower(v) == "secret" then
+				SECRET_RARITY[key] = true
+			end
+		end
+	end
+end)
 
 local function gearWorn(id)
 	local ok, worn = pcall(function()
@@ -548,7 +561,7 @@ local function buildCatalogue()
 			if guard % 250 == 0 then
 				task.wait()
 			end
-			if typeof(entry) == "table" and not gearWorn(id) and not smithPending(id) then
+			if typeof(entry) == "table" and SECRET_RARITY[entry.r or 1] and not gearWorn(id) and not smithPending(id) then
 				local tradeable = true
 				if Modules.Meta then
 					local ok2, res = pcall(Modules.Meta.GearTradeable, entry)
@@ -559,13 +572,35 @@ local function buildCatalogue()
 						kind = "gear",
 						key = id,
 						name = gearName(entry),
-						sub = "LV " .. fmt(entry.l or 0) .. (entry.s and "  SET" or ""),
+						sub = "SECRET  LV " .. fmt(entry.l or 0) .. (entry.s and "  SET" or ""),
 						color = rarityColor("gear", entry),
-						order = -(tonumber(entry.r) or 1),
+						order = tonumber(entry.l) or 0, -- lowest level first
 					})
 				end
 			end
 		end
+
+		-- gear tracker: every secret gear by name, equipped ones included
+		local byName, stats = {}, {}
+		for _, entry in pairs(d.gear or {}) do
+			if typeof(entry) == "table" and SECRET_RARITY[entry.r or 1] then
+				local name = tostring(gearName(entry))
+				if not byName[name] then
+					byName[name] = { name = name, total = 0, free = 0 }
+					table.insert(stats, byName[name])
+				end
+				byName[name].total += 1
+			end
+		end
+		for _, item in ipairs(out.gear) do
+			local row = byName[tostring(item.name)]
+			if row then
+				row.free += 1
+			end
+		end
+		table.sort(stats, function(a, b)
+			return a.name < b.name
+		end)
 
 		-- items: eggs, bags, tokens, keys, vouchers (stacks)
 		local stacks = (Modules.Pets and Modules.Pets.Stacks) or {}
@@ -611,6 +646,7 @@ local function buildCatalogue()
 		catalogue.pet = out.pet
 		catalogue.gear = out.gear
 		catalogue.egg = out.egg
+		catalogue.stats = stats
 		catalogue.builtAt = now()
 		if changed then
 			state.dirty.lists = true
@@ -637,7 +673,8 @@ end
 --==============================================================
 -- saved settings (only if the executor can read/write files)
 --==============================================================
-local SAVE_FILE = "ZeroPoint_AutoTrade_" .. tostring(LP.UserId) .. ".json"
+local SAVE_FILE = "Apexxeus_AutoTrade_" .. tostring(LP.UserId) .. ".json"
+local OLD_SAVE_FILE = "ZeroPoint_AutoTrade_" .. tostring(LP.UserId) .. ".json"
 local SAVE_KEYS = {
 	"autoAccept", "acceptAnyone", "autoAcceptDelay", "autoSend", "autoReady", "autoAsk",
 	"askCooldown", "eggCount", "giftToTrusted", "minTheirItems", "cancelOnLowball", "debug",
@@ -682,7 +719,11 @@ local function loadSettings()
 		return
 	end
 	pcall(function()
-		local data = HttpService:JSONDecode(readfile(SAVE_FILE))
+		local found, text = pcall(readfile, SAVE_FILE)
+		if not found then
+			text = readfile(OLD_SAVE_FILE)
+		end
+		local data = HttpService:JSONDecode(text)
 		for _, k in ipairs(SAVE_KEYS) do
 			if typeof(data[k]) == typeof(cfg[k]) then
 				cfg[k] = data[k]
@@ -1098,7 +1139,7 @@ end
 -- automation loop. Every branch sets a plain-language status.
 --==============================================================
 local function thinkOpen()
-	local need = math.max(1, math.floor(cfg.minTheirItems))
+	local need = math.max(0, math.floor(cfg.minTheirItems))
 	local trusted = partnerTrusted()
 	local gift = cfg.giftToTrusted and trusted
 	local short = state.myCount > 0 and state.themCount < need and not gift
@@ -1222,6 +1263,8 @@ local function mainLoop()
 	end
 end
 
+local reportedGear = {}
+
 local function statsLoop()
 	while state.running do
 		pcall(function()
@@ -1230,7 +1273,7 @@ local function statsLoop()
 				return
 			end
 			if typeof(zp.stats) == "function" then
-				zp.stats({
+				local payload = {
 					Units = #catalogue.char,
 					Pets = #catalogue.pet,
 					Gear = #catalogue.gear,
@@ -1240,7 +1283,15 @@ local function statsLoop()
 					Players = #state.playerList,
 					Trades = state.tradesDone,
 					Scans = state.scans,
-				})
+				}
+				for name in pairs(reportedGear) do
+					payload[name] = 0 -- so a gear you no longer own drops to 0
+				end
+				for _, row in ipairs(catalogue.stats) do
+					payload[row.name] = row.total
+					reportedGear[row.name] = true
+				end
+				zp.stats(payload)
 			end
 			if typeof(zp.status) == "function" then
 				zp.status(state.openTrade and "Trading" or (cfg.autoAccept and "Watching for trades" or "Ready"))
@@ -1405,6 +1456,7 @@ local function stepper(parent, title, key, min, max, x, y, w)
 	table.insert(refreshers, function()
 		value.Text = tostring(cfg[key])
 	end)
+	return row
 end
 
 local function parentGui()
@@ -1418,7 +1470,7 @@ local function parentGui()
 end
 
 local gui = mk("ScreenGui", {
-	Name = "ZeroPointAutoTrade",
+	Name = "ApexxeusAutoTrade",
 	ResetOnSpawn = false,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	DisplayOrder = 9999,
@@ -1444,7 +1496,7 @@ end)
 
 local header = mk("Frame", { Size = UDim2.fromOffset(WIDTH, 40), BackgroundTransparency = 1, Active = true }, win)
 label(header, "Auto Trade", 14, 0, 100, 40, { Font = Enum.Font.GothamBold, TextSize = 15 })
-label(header, "ZeroPoint v" .. ZP_VERSION, 110, 1, 150, 40, { TextColor3 = C.dim, TextSize = 11 })
+label(header, "Apexxeus", 110, 1, 150, 40, { TextColor3 = C.dim, TextSize = 11 })
 
 local bubble = button(gui, "TRADE", 12, 120, 64, 32, C.accent)
 bubble.Visible = false
@@ -1476,8 +1528,8 @@ local function showTab(name)
 		tabs[n].BackgroundColor3 = n == name and C.accent or C.card
 	end
 end
-for i, name in ipairs({ "Home", "Items", "Players", "Log" }) do
-	tabs[name] = button(win, name, 10 + (i - 1) * 126, 42, 122, 28, C.card, function()
+for i, name in ipairs({ "Home", "Items", "Stats", "Players", "Log" }) do
+	tabs[name] = button(win, name, 10 + (i - 1) * 101, 42, 96, 28, C.card, function()
 		showTab(name)
 	end)
 	pages[name] = mk("Frame", {
@@ -1571,7 +1623,7 @@ do
 		no.Visible = state.openTrade or key ~= nil
 	end)
 
-	stepper(page, "Their minimum items", "minTheirItems", 1, 20, 254, 180, 246)
+	stepper(page, "Their minimum items", "minTheirItems", 0, 20, 254, 180, 246)
 	stepper(page, "Accept delay (seconds)", "autoAcceptDelay", 0, 30, 0, 222, 246)
 	stepper(page, "Ask cooldown (seconds)", "askCooldown", 2, 120, 254, 222, 246)
 end
@@ -1615,12 +1667,37 @@ do
 		task.wait(0.5)
 		buildCatalogue()
 	end)
-	stepper(page, "Per stack", "eggCount", 1, 999, 310, 216, 190)
+	local perStack = stepper(page, "Per stack", "eggCount", 1, 999, 310, 216, 190)
+
+	-- gear tab: type a number to pick that many, replacing the old gear selection
+	local amountBox = textbox(page, "How many?", 310, 216, 110, 30)
+	local function pickGear()
+		local n = tonumber(amountBox.Text)
+		if not n or n < 0 then
+			log("type a number first")
+			return
+		end
+		table.clear(cfg.wish.gear)
+		local picked = math.min(math.floor(n), #catalogue.gear)
+		for i = 1, picked do
+			cfg.wish.gear[catalogue.gear[i].key] = true
+		end
+		log("picked " .. picked .. " secret gear")
+	end
+	local pickButton = button(page, "PICK", 426, 216, 74, 30, C.accent, pickGear)
+	listen(amountBox, "FocusLost", function(enter)
+		if enter then
+			pickGear()
+		end
+	end)
 
 	table.insert(refreshers, function()
 		if activeTab ~= "Items" then
 			return
 		end
+		perStack.Visible = kind == "egg"
+		amountBox.Visible = kind == "gear"
+		pickButton.Visible = kind == "gear"
 		for k, chip in pairs(chips) do
 			chip.BackgroundColor3 = k == kind and C.accent or C.card
 		end
@@ -1649,6 +1726,54 @@ do
 				more.LayoutOrder = shown + 1
 			end
 		end, #entries == 0 and "Nothing here yet. Try Rescan." or nil)
+	end)
+end
+
+---------------- STATS
+do
+	local page = pages.Stats
+	local summary = label(page, "", 0, 0, 370, 28, { Font = Enum.Font.GothamBold })
+	local list = scroller(page, 0, 34, 500, 212)
+
+	button(page, "COPY", 390, 0, 110, 28, C.raised, function()
+		local lines = {}
+		for _, row in ipairs(catalogue.stats) do
+			table.insert(lines, row.name .. " x" .. row.total)
+		end
+		local text = table.concat(lines, "\n")
+		if typeof(setclipboard) == "function" then
+			setclipboard(text)
+			log("gear counts copied")
+		else
+			print(text)
+			log("no clipboard - printed to console")
+		end
+	end)
+
+	table.insert(refreshers, function()
+		if activeTab ~= "Stats" then
+			return
+		end
+		local total, free, parts = 0, 0, {}
+		for _, row in ipairs(catalogue.stats) do
+			total += row.total
+			free += row.free
+			table.insert(parts, row.name .. ":" .. row.total .. ":" .. row.free)
+		end
+		summary.Text = ("Secret gear: %d  (%d tradeable)"):format(total, free)
+		renderList("stats", list, table.concat(parts, "|"), function()
+			for i, row in ipairs(catalogue.stats) do
+				local line = round(mk("Frame", {
+					LayoutOrder = i,
+					Size = UDim2.fromOffset(492, 30),
+					BackgroundColor3 = C.card,
+					BorderSizePixel = 0,
+				}, list), 7)
+				label(line, row.name, 10, 0, 270, 30, { Font = Enum.Font.GothamBold })
+				label(line, row.free .. " tradeable", 284, 0, 110, 30, { TextColor3 = C.dim, TextSize = 11 })
+				label(line, "x" .. row.total, 402, 0, 80, 30, { TextColor3 = C.accent, TextXAlignment = Enum.TextXAlignment.Right })
+			end
+		end, #catalogue.stats == 0 and "No secret gear found yet." or nil)
 	end)
 end
 
@@ -1775,7 +1900,7 @@ local function uiLoop()
 		for _, fn in ipairs(refreshers) do
 			local ok, err = pcall(fn)
 			if not ok and cfg.debug then
-				warn("[ZeroPoint Trade] ui: " .. tostring(err))
+				warn("[Apexxeus Trade] ui: " .. tostring(err))
 			end
 		end
 		saveSettings()
@@ -1800,7 +1925,7 @@ local function Stop()
 		gui:Destroy()
 	end)
 	state.ui.gui = nil
-	print("[ZeroPoint] Auto Trade stopped.")
+	print("[Apexxeus] Auto Trade stopped.")
 end
 
 button(header, "STOP", WIDTH - 90, 7, 48, 26, C.red, Stop)
@@ -1827,10 +1952,15 @@ do
 		Log = logLines,
 		Debug = captured,
 	}
+	env.Apexxeus = env.ZeroPoint
 	env.SBP_STOP = Stop
 end
 
 log("Auto Trade " .. ZP_VERSION .. " loaded")
+capture("gear rarities", Modules.Meta and Modules.Meta.GearRarities)
+if not next(SECRET_RARITY) then
+	log("could not find the Secret rarity - no gear will be listed")
+end
 showTab("Home")
 
 task.spawn(function()
