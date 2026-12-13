@@ -921,6 +921,7 @@ local function resetSession()
 	session.changedAt = now()
 	session.openedAt = now()
 	session.nextReady = 0
+	session.readySentAt, session.readyConfirmed, session.resends = 0, false, 0
 	session.cancelled = false
 end
 resetSession()
@@ -1000,7 +1001,8 @@ local function sendOffer()
 end
 
 local function readyUp(value)
-	session.nextReady = now() + 2.5 -- retry pace if the server says "not yet"
+	session.nextReady = now() + 0.6 -- retry pace if the server says "not yet"
+	session.readySentAt, session.readyConfirmed = now(), false
 	if trade("ready", value) then
 		state.youReady = value
 		log(value and "ready" or "not ready")
@@ -1103,6 +1105,9 @@ local function onTradeEvent(kind, payload)
 		end
 		state.myCount, state.themCount = mine, theirs
 		state.youReady = data.youReady == true
+		if state.youReady then
+			session.readyConfirmed, session.resends = true, 0
+		end
 		state.themReady = data.themReady == true
 		state.countdown = tonumber(data.countdown) or false
 	elseif kind == "declined" and state.openTrade then
@@ -1156,7 +1161,7 @@ local function thinkOpen()
 		if not maySend() then
 			blocked = true
 		else
-			if now() - session.openedAt >= 1 then
+			if now() - session.openedAt >= 0.3 then
 				once("send", sendOffer)
 			end
 			setStatus("Adding your items...")
@@ -1167,6 +1172,12 @@ local function thinkOpen()
 	if sending then
 		setStatus("Adding your items...")
 	elseif state.youReady then
+		if cfg.autoReady and not session.readyConfirmed and session.resends < 3 and now() - session.readySentAt > 1.5 then
+			session.resends += 1
+			once("ready", function()
+				readyUp(true)
+			end)
+		end
 		setStatus(state.themReady and "Both ready" or "Ready - waiting for them")
 	elseif not cfg.autoReady then
 		setStatus("Trade open - Auto Ready is off")
@@ -1176,7 +1187,7 @@ local function thinkOpen()
 		setStatus(("Waiting for their items (%d/%d)"):format(state.themCount, need))
 	elseif short then
 		setStatus(trusted and "Waiting: turn on Gift mode or wait for their items" or ("Waiting: they offer %d/%d and are not trusted for gifts"):format(state.themCount, need))
-	elseif now() - session.changedAt < 1.5 or now() < session.nextReady then
+	elseif now() - session.changedAt < ((state.myCount > 0 and (gift or need == 0)) and 0.25 or 1) or now() < session.nextReady then
 		setStatus("Checking the offer...")
 	else
 		once("ready", function()
@@ -1248,7 +1259,7 @@ local function mainLoop()
 				lastResync = now()
 				requestData()
 			end
-			if state.snap and now() - lastScan > 12 then
+			if state.snap and not state.openTrade and now() - lastScan > 12 then
 				lastScan = now()
 				buildCatalogue()
 				state.scans += 1
@@ -1259,7 +1270,7 @@ local function mainLoop()
 			state.lastError = tostring(err)
 			log("loop: " .. tostring(err))
 		end
-		task.wait(0.4)
+		task.wait(state.openTrade and 0.1 or 0.4)
 	end
 end
 
