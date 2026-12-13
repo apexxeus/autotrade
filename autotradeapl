@@ -772,7 +772,7 @@ local function encodeSettings()
 	table.sort(data.allow)
 	for _, kind in ipairs(CAT_KINDS) do
 		for key in pairs(cfg.wish[kind]) do
-			table.insert(data.wish, { kind, key })
+			table.insert(data.wish, { kind, key, cfg.wish[kind][key] })
 		end
 	end
 	table.sort(data.wish, function(a, b)
@@ -814,7 +814,7 @@ local function loadSettings()
 		end
 		for _, item in ipairs(data.wish or {}) do
 			if cfg.wish[item[1]] then
-				cfg.wish[item[1]][item[2]] = true
+				cfg.wish[item[1]][item[2]] = item[3] or true
 			end
 		end
 	end)
@@ -1053,7 +1053,8 @@ end
 
 local function addItem(item)
 	if item.kind == "egg" then
-		local amount = math.clamp(math.floor(cfg.eggCount), 1, math.max(1, math.floor(item.count or 1)))
+		local want = tonumber(cfg.wish.egg[item.key]) or cfg.eggCount
+		local amount = math.clamp(math.floor(want), 1, math.max(1, math.floor(item.count or 1)))
 		return (trade("add", "egg", item.key, amount))
 	end
 	return (trade("add", item.kind, item.key))
@@ -1749,10 +1750,11 @@ end
 do
 	local page = pages.Items
 	local kind, limit = "char", 100
+	local focus = nil -- id of the row that the number box applies to
 	local chips = {}
 	for i, def in ipairs({ { "char", "Units" }, { "pet", "Pets" }, { "gear", "Gear" }, { "egg", "Items" } }) do
 		chips[def[1]] = button(page, def[2], (i - 1) * 74, 0, 70, 28, C.card, function()
-			kind, limit = def[1], 100
+			kind, limit, focus = def[1], 100, nil
 		end)
 	end
 	local search = textbox(page, "Search...", 300, 0, 200, 28)
@@ -1769,9 +1771,69 @@ do
 		return out
 	end
 
+	-- identical things share one row: gear by name, pets by name + roll + stars
+	local function grouped(entries)
+		local groups, byId = {}, {}
+		for _, e in ipairs(entries) do
+			local id = e.key
+			if e.kind == "gear" then
+				id = tostring(e.name)
+			elseif e.kind == "pet" then
+				id = tostring(e.name) .. "|" .. tostring(e.sub)
+			end
+			local g = byId[id]
+			if not g then
+				g = { id = id, name = tostring(e.name), color = e.color, entries = {}, picked = 0, low = e.order, high = e.order }
+				byId[id] = g
+				table.insert(groups, g)
+			end
+			table.insert(g.entries, e)
+			g.low, g.high = math.min(g.low, e.order), math.max(g.high, e.order)
+			local value = cfg.wish[e.kind][e.key]
+			if value then
+				g.picked += e.kind == "egg" and (tonumber(value) or cfg.eggCount) or 1
+			end
+		end
+		return groups, byId
+	end
+
+	local amountBox = textbox(page, "How many?", 310, 216, 110, 30)
+
+	local function setAmount()
+		local n = tonumber(amountBox.Text)
+		local _, byId = grouped(catalogue[kind])
+		local g = focus and byId[focus]
+		if not g then
+			log("tap a row first")
+			return
+		end
+		if not n or n < 0 then
+			log("type a number first")
+			return
+		end
+		n = math.floor(n)
+		if kind == "egg" then
+			local e = g.entries[1]
+			cfg.wish.egg[e.key] = n > 0 and math.min(n, e.count) or nil
+		else
+			-- gear is ordered lowest level first, so upgraded copies go last
+			for i, e in ipairs(g.entries) do
+				cfg.wish[kind][e.key] = i <= n or nil
+			end
+		end
+		log("set " .. g.name .. " to " .. n)
+	end
+
+	local setButton = button(page, "SET", 426, 216, 74, 30, C.accent, setAmount)
+	listen(amountBox, "FocusLost", function(enter)
+		if enter then
+			setAmount()
+		end
+	end)
+
 	button(page, "Select shown", 0, 216, 120, 30, C.raised, function()
 		for _, e in ipairs(visibleEntries()) do
-			cfg.wish[e.kind][e.key] = true
+			cfg.wish[e.kind][e.key] = cfg.wish[e.kind][e.key] or (e.kind == "egg" and 1 or true)
 		end
 	end)
 	button(page, "Clear all", 126, 216, 90, 30, C.raised, function()
@@ -1785,65 +1847,58 @@ do
 		state.deepScan = true
 		buildCatalogue()
 	end)
-	local perStack = stepper(page, "Per stack", "eggCount", 1, 999, 310, 216, 190)
-
-	-- gear tab: type a number to pick that many, replacing the old gear selection
-	local amountBox = textbox(page, "How many?", 310, 216, 110, 30)
-	local function pickGear()
-		local n = tonumber(amountBox.Text)
-		if not n or n < 0 then
-			log("type a number first")
-			return
-		end
-		table.clear(cfg.wish.gear)
-		local picked = math.min(math.floor(n), #catalogue.gear)
-		for i = 1, picked do
-			cfg.wish.gear[catalogue.gear[i].key] = true
-		end
-		log("picked " .. picked .. " secret gear")
-	end
-	local pickButton = button(page, "PICK", 426, 216, 74, 30, C.accent, pickGear)
-	listen(amountBox, "FocusLost", function(enter)
-		if enter then
-			pickGear()
-		end
-	end)
 
 	table.insert(refreshers, function()
 		if activeTab ~= "Items" then
 			return
 		end
-		perStack.Visible = kind == "egg"
-		amountBox.Visible = kind == "gear"
-		pickButton.Visible = kind == "gear"
+		amountBox.Visible = kind ~= "char"
+		setButton.Visible = kind ~= "char"
 		for k, chip in pairs(chips) do
 			chip.BackgroundColor3 = k == kind and C.accent or C.card
 		end
-		local entries = visibleEntries()
-		local shown = math.min(#entries, limit)
-		local parts = { kind, search.Text, limit, #entries, tostring(snap() ~= nil), tostring(catalogue.error) }
+		local groups, byId = grouped(visibleEntries())
+		amountBox.PlaceholderText = focus and byId[focus] and "How many?" or "Tap a row"
+		local shown = math.min(#groups, limit)
+		local parts = { kind, search.Text, limit, #groups, tostring(focus), tostring(snap() ~= nil), tostring(catalogue.error) }
 		for i = 1, shown do
-			local e = entries[i]
-			table.insert(parts, tostring(e.key) .. tostring(e.sub) .. (cfg.wish[kind][e.key] and "*" or ""))
+			local g = groups[i]
+			table.insert(parts, table.concat({ tostring(g.id), #g.entries, g.picked, g.low, g.high, tostring(g.entries[1].sub) }, ":"))
 		end
 		renderList("items", list, table.concat(parts, "|"), function()
 			for i = 1, shown do
-				local e = entries[i]
-				local on = cfg.wish[e.kind][e.key] == true
-				local row = button(list, "", 0, 0, 492, 30, on and Color3.fromRGB(38, 70, 62) or C.card, function()
-					cfg.wish[e.kind][e.key] = (not cfg.wish[e.kind][e.key]) or nil
+				local g = groups[i]
+				local first = g.entries[1]
+				local color = g.picked > 0 and Color3.fromRGB(38, 70, 62) or C.card
+				local row = button(list, "", 0, 0, 492, 30, focus == g.id and C.raised or color, function()
+					if kind == "char" then
+						cfg.wish.char[first.key] = (not cfg.wish.char[first.key]) or nil
+					else
+						focus = g.id
+						amountBox.Text = g.picked > 0 and tostring(g.picked) or ""
+					end
 				end)
 				row.LayoutOrder = i
-				label(row, (on and "[x]  " or "[ ]  ") .. tostring(e.name), 10, 0, 290, 30, { TextColor3 = e.color or C.text })
-				label(row, tostring(e.sub), 306, 0, 176, 30, { TextColor3 = C.dim, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right })
+
+				local info, mark = tostring(first.sub), g.picked > 0 and "[x]  " or "[ ]  "
+				if kind == "gear" then
+					local level = g.low == g.high and tostring(g.low) or (g.low .. "-" .. g.high)
+					info = ("LV %s   picked %d / %d"):format(level, g.picked, #g.entries)
+				elseif kind == "pet" then
+					info = ("%s   %d / %d"):format(tostring(first.sub), g.picked, #g.entries)
+				elseif kind == "egg" then
+					info = ("picked %d / %d"):format(g.picked, first.count)
+				end
+				label(row, (focus == g.id and "> " or "") .. mark .. g.name, 10, 0, 260, 30, { TextColor3 = g.color or C.text })
+				label(row, info, 276, 0, 206, 30, { TextColor3 = C.dim, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right })
 			end
-			if #entries > shown then
-				local more = button(list, "Show more (" .. (#entries - shown) .. " left)", 0, 0, 492, 28, C.raised, function()
+			if #groups > shown then
+				local more = button(list, "Show more (" .. (#groups - shown) .. " left)", 0, 0, 492, 28, C.raised, function()
 					limit += 100
 				end)
 				more.LayoutOrder = shown + 1
 			end
-		end, #entries == 0 and (not snap() and "Inventory not found yet. Press Rescan."
+		end, #groups == 0 and (not snap() and "Inventory not found yet. Press Rescan."
 			or catalogue.error and "Scan failed - see the Log tab."
 			or "Nothing tradeable in this category.") or nil)
 	end)
