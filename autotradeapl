@@ -212,7 +212,7 @@ local Modules = {}
 local function safeRequire(path)
 	local obj = ReplicatedStorage
 	for _, part in ipairs(path) do
-		obj = obj and obj:FindFirstChild(part)
+		obj = obj and obj:WaitForChild(part, 10)
 	end
 	if not obj then
 		return nil
@@ -237,7 +237,7 @@ local TradeFn, TradeEv, DataEv, ResyncEv
 if Remotes then
 	TradeFn = Remotes:WaitForChild("Trade", 15)
 	TradeEv = Remotes:WaitForChild("TradeEv", 15)
-	DataEv = Remotes:FindFirstChild("Data")
+	DataEv = Remotes:FindFirstChild("Data") -- removed by a game update
 	ResyncEv = Remotes:FindFirstChild("Resync")
 end
 
@@ -478,9 +478,83 @@ local function smithPending(id)
 	return typeof(pending) == "table" and pending.id == id
 end
 
+--==============================================================
+-- inventory source: the game's own copy of your profile, in memory
+--==============================================================
+local profiles = setmetatable({}, { __mode = "k" }) -- [table] = { sig, changedAt }
+local lastDeepScan = -100
+
+local function isProfile(t)
+	return typeof(rawget(t, "owned")) == "table"
+		and typeof(rawget(t, "gear")) == "table"
+		and typeof(rawget(t, "petBag")) == "table"
+end
+
+-- a cheap fingerprint, so we can tell which copy the game is still updating
+local function fingerprint(t)
+	local gearCount, levels, petCount, units = 0, 0, 0, 0
+	for _, entry in pairs(t.gear) do
+		gearCount += 1
+		levels += typeof(entry) == "table" and tonumber(entry.l) or 0
+	end
+	for _ in pairs(t.petBag) do
+		petCount += 1
+	end
+	for _, n in pairs(t.owned) do
+		units += tonumber(n) or 0
+	end
+	return table.concat({ gearCount, levels, petCount, units, tostring(t.gems), tostring(t.petEggs), tostring(t.lootBags) }, ":")
+end
+
+local function refreshProfile()
+	if typeof(getgc) ~= "function" then
+		return
+	end
+	-- searching memory can stutter the game, so do it rarely and never mid-trade
+	local due = state.deepScan or not next(profiles) or now() - lastDeepScan > 60
+	if due and now() - lastDeepScan > 1 and not (state.openTrade and next(profiles)) then
+		local first = not next(profiles)
+		lastDeepScan = now()
+		state.deepScan = false
+		for _, t in ipairs(getgc(true)) do
+			if typeof(t) == "table" and isProfile(t) and not profiles[t] then
+				profiles[t] = { changedAt = first and 0 or now() }
+			end
+		end
+	end
+
+	local best, bestTrades, bestActivity, bestChanged = nil, -1, -1, -1
+	for t, info in pairs(profiles) do
+		if isProfile(t) then
+			local sig = fingerprint(t)
+			if info.sig and info.sig ~= sig then
+				info.changedAt = now()
+			end
+			info.sig = sig
+			-- newest copy: most trades, then most play, then most recently changed
+			local trades = tonumber(t.trades) or 0
+			local activity = (tonumber(t.totalKills) or 0) + (tonumber(t.rolls) or 0)
+			if
+				trades > bestTrades
+				or (trades == bestTrades and activity > bestActivity)
+				or (trades == bestTrades and activity == bestActivity and info.changedAt > bestChanged)
+			then
+				best, bestTrades, bestActivity, bestChanged = t, trades, activity, info.changedAt
+			end
+		end
+	end
+	if best then
+		applyData(best)
+	end
+end
+
 local function buildCatalogue()
 	if catalogue.building then
 		return
+	end
+	local found, problem = pcall(refreshProfile)
+	if not found then
+		log("reading inventory: " .. tostring(problem))
 	end
 	local d = snap()
 	if typeof(d) ~= "table" then
@@ -647,6 +721,11 @@ local function buildCatalogue()
 		catalogue.gear = out.gear
 		catalogue.egg = out.egg
 		catalogue.stats = stats
+		local summary = ("scan: %d units, %d pets, %d secret gear, %d items"):format(#out.char, #out.pet, #out.gear, #out.egg)
+		if summary ~= catalogue.summary then
+			catalogue.summary = summary
+			log(summary)
+		end
 		catalogue.builtAt = now()
 		if changed then
 			state.dirty.lists = true
@@ -654,6 +733,7 @@ local function buildCatalogue()
 	end)
 
 	catalogue.building = false
+	catalogue.error = not ok and tostring(err) or nil
 	if not ok then
 		log("inventory scan: " .. tostring(err))
 	end
@@ -971,28 +1051,50 @@ local function pendingItems()
 	return out
 end
 
+local function addItem(item)
+	if item.kind == "egg" then
+		local amount = math.clamp(math.floor(cfg.eggCount), 1, math.max(1, math.floor(item.count or 1)))
+		return (trade("add", "egg", item.key, amount))
+	end
+	return (trade("add", item.kind, item.key))
+end
+
 local function sendOffer()
 	sending = true
 	local ok, err = pcall(function()
-		for _, item in ipairs(pendingItems()) do
+		local items = pendingItems()
+		local placed, misses = 0, 0
+		for i, item in ipairs(items) do
 			if not (state.running and state.openTrade and cfg.autoSend and maySend()) then
 				return
 			end
-			session.added[item.kind][item.key] = true -- never retry a refused item
-			local accepted
-			if item.kind == "egg" then
-				local amount = math.clamp(math.floor(cfg.eggCount), 1, math.max(1, math.floor(item.count or 1)))
-				accepted = trade("add", "egg", item.key, amount)
-			else
-				accepted = trade("add", item.kind, item.key)
+			session.added[item.kind][item.key] = true
+			local accepted = addItem(item)
+			if not accepted and state.openTrade then
+				task.wait(0.3) -- one retry in case we were going too fast
+				accepted = addItem(item)
 			end
 			if accepted then
+				placed, misses = placed + 1, 0
 				state.myCount += 1
 				session.changedAt = now()
 				log("added " .. tostring(item.name))
+			else
+				misses += 1
+				if misses >= 3 then
+					-- the trade is most likely full: do not keep the ready waiting
+					for j = i + 1, #items do
+						session.added[items[j].kind][items[j].key] = true
+					end
+					log("3 refused in a row - skipping the rest")
+					break
+				end
 			end
-			task.wait(0.15)
+			if i < #items then
+				task.wait(0.05)
+			end
 		end
+		log(("placed %d items, %.1fs after the trade opened"):format(placed, now() - session.openedAt))
 	end)
 	sending = false
 	if not ok then
@@ -1005,7 +1107,7 @@ local function readyUp(value)
 	session.readySentAt, session.readyConfirmed = now(), false
 	if trade("ready", value) then
 		state.youReady = value
-		log(value and "ready" or "not ready")
+		log(value and ("ready, %.1fs after the trade opened"):format(now() - session.openedAt) or "not ready")
 	end
 end
 
@@ -1123,6 +1225,7 @@ local function onTradeEvent(kind, payload)
 			log("trade complete")
 			requestResync()
 			task.delay(1.5, function()
+				state.deepScan = true
 				pcall(buildCatalogue)
 			end)
 		else
@@ -1187,7 +1290,7 @@ local function thinkOpen()
 		setStatus(("Waiting for their items (%d/%d)"):format(state.themCount, need))
 	elseif short then
 		setStatus(trusted and "Waiting: turn on Gift mode or wait for their items" or ("Waiting: they offer %d/%d and are not trusted for gifts"):format(state.themCount, need))
-	elseif now() - session.changedAt < ((state.myCount > 0 and (gift or need == 0)) and 0.25 or 1) or now() < session.nextReady then
+	elseif now() - session.changedAt < ((state.myCount > 0 and (gift or need == 0)) and 0.1 or 1) or now() < session.nextReady then
 		setStatus("Checking the offer...")
 	else
 		once("ready", function()
@@ -1255,11 +1358,11 @@ local function mainLoop()
 	while state.running do
 		local ok, err = pcall(function()
 			think()
-			if now() - lastResync > 30 and not state.openTrade then
+			if now() - lastResync > 30 and not state.openTrade and (DataEv or not state.snap) then
 				lastResync = now()
 				requestData()
 			end
-			if state.snap and not state.openTrade and now() - lastScan > 12 then
+			if now() - lastScan > (state.openTrade and 60 or 12) then
 				lastScan = now()
 				buildCatalogue()
 				state.scans += 1
@@ -1368,7 +1471,9 @@ local function label(parent, text, x, y, w, h, props)
 		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, parent)
 	for k, v in pairs(props or {}) do
-		l[k] = v
+		pcall(function()
+			l[k] = v
+		end)
 	end
 	return l
 end
@@ -1556,7 +1661,7 @@ local function renderList(name, list, signature, build, empty)
 	if signatures[name] == signature then
 		return
 	end
-	signatures[name] = signature
+	signatures[name] = nil
 	for _, child in ipairs(list:GetChildren()) do
 		if child:IsA("GuiObject") then
 			child:Destroy()
@@ -1566,6 +1671,7 @@ local function renderList(name, list, signature, build, empty)
 	if empty then
 		label(list, empty, 0, 0, 480, 24, { TextColor3 = C.dim, TextSize = 12 })
 	end
+	signatures[name] = signature
 end
 
 ---------------- HOME
@@ -1674,8 +1780,9 @@ do
 		end
 	end)
 	button(page, "Rescan", 222, 216, 80, 30, C.raised, function()
-		requestData()
+		requestResync()
 		task.wait(0.5)
+		state.deepScan = true
 		buildCatalogue()
 	end)
 	local perStack = stepper(page, "Per stack", "eggCount", 1, 999, 310, 216, 190)
@@ -1714,7 +1821,7 @@ do
 		end
 		local entries = visibleEntries()
 		local shown = math.min(#entries, limit)
-		local parts = { kind, search.Text, limit, #entries }
+		local parts = { kind, search.Text, limit, #entries, tostring(snap() ~= nil), tostring(catalogue.error) }
 		for i = 1, shown do
 			local e = entries[i]
 			table.insert(parts, tostring(e.key) .. tostring(e.sub) .. (cfg.wish[kind][e.key] and "*" or ""))
@@ -1736,7 +1843,9 @@ do
 				end)
 				more.LayoutOrder = shown + 1
 			end
-		end, #entries == 0 and "Nothing here yet. Try Rescan." or nil)
+		end, #entries == 0 and (not snap() and "Inventory not found yet. Press Rescan."
+			or catalogue.error and "Scan failed - see the Log tab."
+			or "Nothing tradeable in this category.") or nil)
 	end)
 end
 
@@ -1905,13 +2014,16 @@ do
 	end)
 end
 
+local reportedErrors = {}
+
 local function uiLoop()
 	while state.running do
 		statusLabel.Text = state.statusText
 		for _, fn in ipairs(refreshers) do
 			local ok, err = pcall(fn)
-			if not ok and cfg.debug then
-				warn("[Apexxeus Trade] ui: " .. tostring(err))
+			if not ok and not reportedErrors[tostring(err)] then
+				reportedErrors[tostring(err)] = true
+				log("ui: " .. tostring(err))
 			end
 		end
 		saveSettings()
@@ -1968,6 +2080,12 @@ do
 end
 
 log("Auto Trade " .. ZP_VERSION .. " loaded")
+capture("loaded", {
+	Meta = Modules.Meta ~= nil,
+	Pets = Modules.Pets ~= nil,
+	Defs = Modules.Defs ~= nil,
+	Data = DataEv ~= nil,
+})
 capture("gear rarities", Modules.Meta and Modules.Meta.GearRarities)
 if not next(SECRET_RARITY) then
 	log("could not find the Secret rarity - no gear will be listed")
@@ -1976,12 +2094,13 @@ showTab("Home")
 
 task.spawn(function()
 	local deadline = now() + 18
+	pcall(buildCatalogue)
 	while state.running and not snap() and now() < deadline do
 		requestData()
 		task.wait(2)
+		pcall(buildCatalogue)
 	end
-	pcall(buildCatalogue)
-	log(snap() and "inventory loaded" or "no profile data yet - press Rescan")
+	log(snap() and "inventory loaded" or typeof(getgc) ~= "function" and "this executor has no getgc, cannot read the inventory" or "inventory not found - press Rescan")
 end)
 
 task.spawn(mainLoop)
